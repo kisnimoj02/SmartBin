@@ -1,0 +1,337 @@
+#include <Servo.h>
+#include <AccelStepper.h>
+
+// ===================================================
+// 핀 정의
+// ===================================================
+#define TRIG_OUTER    22   // 외부 초음파 (사용자 감지)
+#define ECHO_OUTER    23
+#define TRIG_INNER    24   // 내부 초음파 (적재량)
+#define ECHO_INNER    25
+
+#define SERVO_PIN     9    // 덮개 서보모터
+#define SWITCH_OPEN   30   // 덮개 열림 마이크로스위치
+#define SWITCH_CLOSE  31   // 덮개 닫힘 마이크로스위치
+
+#define STEP_PIN      3    // 스텝모터 STEP
+#define DIR_PIN       4    // 스텝모터 DIR
+#define ENABLE_PIN    5    // 스텝모터 ENABLE
+
+#define HEAT_WIRE_PIN 6    // 열선 제어 (MOSFET)
+#define TEMP_PIN      A0   // NTC 서미스터 (과열 방지)
+
+// ===================================================
+// 상수 정의
+// ===================================================
+#define DETECT_DIST     30     // 사용자 감지 거리 (cm)
+#define BIN_HEIGHT      20     // 쓰레기통 내부 높이 (cm)
+#define FULL_THRESHOLD  80.0   // 적재량 가열 시작 임계값 (%)
+#define LID_OPEN_ANGLE  90     // 서보 열림 각도
+#define LID_CLOSE_ANGLE 0      // 서보 닫힘 각도
+#define LID_HOLD_MS     3000   // 뚜껑 열림 유지 시간 (ms)
+#define LID_TIMEOUT_MS  2000   // 스위치 타임아웃 (ms)
+#define MAX_TEMP        60.0   // 열선 과열 방지 임계 온도 (°C)
+#define HEAT_DURATION   5000   // 열선 가열 시간 (ms)
+#define COMPRESS_STEPS  2000   // 열선 이동 스텝 수
+#define STEPPER_SPEED   800
+#define STEPPER_ACCEL   400
+
+// ===================================================
+// 상태 머신 열거형
+// ===================================================
+enum State {
+  IDLE,
+  OPENING,
+  LID_OPEN,
+  CLOSING,
+  HEATING,
+  COMPRESSING,
+  RETURNING,
+  ERROR_STATE
+};
+
+// ===================================================
+// 객체 생성
+// ===================================================
+Servo lidServo;
+AccelStepper stepper(AccelStepper::DRIVER, STEP_PIN, DIR_PIN);
+
+// ===================================================
+// 전역 변수
+// ===================================================
+State currentState   = IDLE;
+unsigned long timer  = 0;
+float fillLevel      = 0.0;
+float temperature    = 0.0;
+bool  errorFlag      = false;
+String errorMsg      = "";
+
+// ===================================================
+// 함수 선언
+// ===================================================
+float measureDistance(int trigPin, int echoPin);
+float getFillLevel();
+float getTemperature();
+void  controlLid(bool open);
+void  controlHeatWire(bool on);
+void  startCompression();
+void  checkErrors();
+void  printStatus();
+String getStateName(State s);
+
+// ===================================================
+// setup()
+// ===================================================
+void setup() {
+  Serial.begin(9600);
+
+  // 핀 모드
+  pinMode(TRIG_OUTER,    OUTPUT);
+  pinMode(ECHO_OUTER,    INPUT);
+  pinMode(TRIG_INNER,    OUTPUT);
+  pinMode(ECHO_INNER,    INPUT);
+  pinMode(SWITCH_OPEN,   INPUT_PULLUP);
+  pinMode(SWITCH_CLOSE,  INPUT_PULLUP);
+  pinMode(HEAT_WIRE_PIN, OUTPUT);
+  pinMode(ENABLE_PIN,    OUTPUT);
+
+  // 초기 상태
+  lidServo.attach(SERVO_PIN);
+  lidServo.write(LID_CLOSE_ANGLE);
+  digitalWrite(HEAT_WIRE_PIN, LOW);
+  digitalWrite(ENABLE_PIN,    HIGH);  // 스텝모터 비활성화 (절전)
+
+  stepper.setMaxSpeed(STEPPER_SPEED);
+  stepper.setAcceleration(STEPPER_ACCEL);
+
+  Serial.println("=============================");
+  Serial.println("  스마트 쓰레기통 초기화 완료  ");
+  Serial.println("=============================");
+}
+
+// ===================================================
+// loop()
+// ===================================================
+void loop() {
+  // [입력 관리] 센서 값 갱신
+  fillLevel   = getFillLevel();
+  temperature = getTemperature();
+
+  // [상태 관리] 오류 감지
+  checkErrors();
+
+  // ─── 상태 머신 ───
+  switch (currentState) {
+
+    // ── IDLE: 사용자 접근 대기 ──
+    case IDLE: {
+      float dist = measureDistance(TRIG_OUTER, ECHO_OUTER);
+      if (dist > 0 && dist < DETECT_DIST) {
+        Serial.println("[IDLE → OPENING] 사용자 감지 (" + String(dist, 1) + "cm)");
+        currentState = OPENING;
+        controlLid(true);
+        timer = millis();
+      }
+      break;
+    }
+
+    // ── OPENING: 덮개 열리는 중 ──
+    case OPENING: {
+      bool isOpen = !digitalRead(SWITCH_OPEN); // PULLUP → LOW = 눌림
+      if (isOpen || millis() - timer > LID_TIMEOUT_MS) {
+        Serial.println("[OPENING → LID_OPEN] 덮개 열림 확인");
+        currentState = LID_OPEN;
+        timer = millis();
+      }
+      break;
+    }
+
+    // ── LID_OPEN: 열린 상태 유지 ──
+    case LID_OPEN: {
+      if (millis() - timer > LID_HOLD_MS) {
+        Serial.println("[LID_OPEN → CLOSING] 자동 닫기 시작");
+        currentState = CLOSING;
+        controlLid(false);
+        timer = millis();
+      }
+      break;
+    }
+
+    // ── CLOSING: 덮개 닫히는 중 ──
+    case CLOSING: {
+      bool isClosed = !digitalRead(SWITCH_CLOSE);
+      if (isClosed || millis() - timer > LID_TIMEOUT_MS) {
+        Serial.println("[CLOSING] 덮개 닫힘 확인 | 적재량: " + String(fillLevel, 1) + "%");
+        if (fillLevel >= FULL_THRESHOLD) {
+          Serial.println("[CLOSING → HEATING] 적재량 임계 초과 → 열선 가동");
+          currentState = HEATING;
+          controlHeatWire(true);
+          timer = millis();
+        } else {
+          Serial.println("[CLOSING → IDLE] 적재량 여유 → 대기 복귀");
+          currentState = IDLE;
+        }
+      }
+      break;
+    }
+
+    // ── HEATING: 열선 가열 ──
+    case HEATING: {
+      // 과열 방지: checkErrors()에서도 감지하지만 즉시 차단 중복 처리
+      if (temperature >= MAX_TEMP) {
+        Serial.println("[HEATING] 과열 감지! 열선 강제 OFF");
+        controlHeatWire(false);
+        errorFlag = true;
+        errorMsg  = "OVERHEAT";
+        currentState = ERROR_STATE;
+        break;
+      }
+      if (millis() - timer > HEAT_DURATION) {
+        controlHeatWire(false);
+        Serial.println("[HEATING → COMPRESSING] 가열 완료 → 열선 이동 시작");
+        currentState = COMPRESSING;
+        startCompression();
+      }
+      break;
+    }
+
+    // ── COMPRESSING: 열선 하강 (압축) ──
+    case COMPRESSING: {
+      stepper.run();
+      if (stepper.distanceToGo() == 0) {
+        Serial.println("[COMPRESSING → RETURNING] 압축 완료 → 열선 복귀");
+        currentState = RETURNING;
+        stepper.moveTo(0);
+      }
+      break;
+    }
+
+    // ── RETURNING: 열선 원위치 복귀 ──
+    case RETURNING: {
+      stepper.run();
+      if (stepper.distanceToGo() == 0) {
+        digitalWrite(ENABLE_PIN, HIGH); // 스텝모터 비활성화 (절전)
+        Serial.println("[RETURNING → IDLE] 복귀 완료 → 대기");
+        currentState = IDLE;
+      }
+      break;
+    }
+
+    // ── ERROR_STATE: 오류 처리 ──
+    case ERROR_STATE: {
+      controlHeatWire(false);
+      controlLid(false);
+      Serial.println("[ERROR] 오류: " + errorMsg);
+      Serial.println("[ERROR] 시스템을 점검 후 재시작하세요.");
+      delay(3000);
+      break;
+    }
+  }
+
+  // [상태 관리] 1초마다 직렬 모니터 출력
+  static unsigned long lastPrint = 0;
+  if (millis() - lastPrint >= 1000) {
+    printStatus();
+    lastPrint = millis();
+  }
+}
+
+// ===================================================
+// 함수 구현부
+// ===================================================
+
+// 초음파 거리 측정
+float measureDistance(int trigPin, int echoPin) {
+  digitalWrite(trigPin, LOW);
+  delayMicroseconds(2);
+  digitalWrite(trigPin, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(trigPin, LOW);
+  long dur = pulseIn(echoPin, HIGH, 30000UL); // 30ms 타임아웃
+  if (dur == 0) return -1.0;
+  return dur * 0.034 / 2.0;
+}
+
+// 내부 초음파 → 적재량(%) 계산
+float getFillLevel() {
+  float dist = measureDistance(TRIG_INNER, ECHO_INNER);
+  if (dist < 0) return fillLevel;                          // 오류 시 이전 값 유지
+  float level = ((BIN_HEIGHT - dist) / BIN_HEIGHT) * 100.0;
+  return constrain(level, 0.0, 100.0);
+}
+
+// NTC 서미스터 온도 변환 (10kΩ, B=3950)
+float getTemperature() {
+  int raw = analogRead(TEMP_PIN);
+  if (raw <= 0) return temperature;
+  float voltage    = raw * (5.0 / 1023.0);
+  float resistance = (5.0 - voltage) / voltage * 10000.0;
+  float tempK      = 1.0 / (log(resistance / 10000.0) / 3950.0 + 1.0 / 298.15);
+  return tempK - 273.15;
+}
+
+// 덮개 제어
+void controlLid(bool open) {
+  lidServo.write(open ? LID_OPEN_ANGLE : LID_CLOSE_ANGLE);
+  Serial.println(open ? "[SERVO] 덮개 열기" : "[SERVO] 덮개 닫기");
+}
+
+// 열선 ON/OFF
+void controlHeatWire(bool on) {
+  digitalWrite(HEAT_WIRE_PIN, on ? HIGH : LOW);
+  Serial.println(on ? "[HEAT] 열선 ON" : "[HEAT] 열선 OFF");
+}
+
+// 스텝모터 압축 시작
+void startCompression() {
+  digitalWrite(ENABLE_PIN, LOW);       // 스텝모터 활성화
+  stepper.moveTo(COMPRESS_STEPS);
+}
+
+// 오류 감지 (상태 관리)
+void checkErrors() {
+  if (errorFlag) return;
+
+  // 과열 감지
+  if (currentState == HEATING && temperature >= MAX_TEMP) {
+    errorFlag    = true;
+    errorMsg     = "OVERHEAT";
+    currentState = ERROR_STATE;
+    controlHeatWire(false);
+    return;
+  }
+
+  // 스위치 충돌 (OPEN + CLOSE 동시 눌림)
+  bool swOpen  = !digitalRead(SWITCH_OPEN);
+  bool swClose = !digitalRead(SWITCH_CLOSE);
+  if (swOpen && swClose) {
+    errorFlag    = true;
+    errorMsg     = "SWITCH_CONFLICT";
+    currentState = ERROR_STATE;
+  }
+}
+
+// 시리얼 모니터 상태 출력
+void printStatus() {
+  Serial.print("[STATUS] ");
+  Serial.print(getStateName(currentState));
+  Serial.print(" | 적재량: ");
+  Serial.print(fillLevel, 1);
+  Serial.print("% | 온도: ");
+  Serial.print(temperature, 1);
+  Serial.println("°C");
+}
+
+String getStateName(State s) {
+  switch (s) {
+    case IDLE:        return "IDLE       ";
+    case OPENING:     return "OPENING    ";
+    case LID_OPEN:    return "LID_OPEN   ";
+    case CLOSING:     return "CLOSING    ";
+    case HEATING:     return "HEATING    ";
+    case COMPRESSING: return "COMPRESSING";
+    case RETURNING:   return "RETURNING  ";
+    case ERROR_STATE: return "ERROR      ";
+    default:          return "UNKNOWN    ";
+  }
+}
